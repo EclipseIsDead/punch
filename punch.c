@@ -6,16 +6,30 @@
 #include <termios.h>
 #include <pthread.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #define SAMPLE_RATE 44100
 #define NUM_STEPS 16
+#define NUM_TRACKS 4
 #define BPM 120
 
-int sequence[NUM_STEPS] = {0};
-int current_step = 0;
+enum {
+    TRACK_KICK = 0,
+    TRACK_SNARE,
+    TRACK_HIHAT,
+    TRACK_TOM
+};
+
+int sequence[NUM_TRACKS][NUM_STEPS] = {0};
+int play_step = 0;
 int cursor_pos = 0;
-int playing = 1;
-int running = 1;
+int cursor_track = 0;
+atomic_int playing = 1;
+atomic_int running = 1;
+pthread_mutex_t sequencer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const char *track_names[NUM_TRACKS] = {"KICK ", "SNARE", "HIHAT", "TOM  "};
+const char track_symbols[NUM_TRACKS] = {'K', 'S', 'H', 'T'};
 
 // Synthesizer DSP functions
 float gen_kick(int t) {
@@ -44,29 +58,47 @@ float gen_tom(int t) {
 }
 
 void* audio_loop(void* arg) {
+    (void)arg;
+
     // mac only audio pipe
     FILE *audio_pipe = popen("play -t raw -r 44100 -b 16 -c 1 -e signed - 2>/dev/null", "w");
+    if (!audio_pipe) {
+        atomic_store(&running, 0);
+        return NULL;
+    }
+    setvbuf(audio_pipe, NULL, _IONBF, 0);
 
     int samples_per_step = (SAMPLE_RATE * 60) / (BPM * 4);
     int t_note = 999999;
-    int active_sound = 0;
+    int step = 0;
+    int active[NUM_TRACKS] = {0};
 
-    while (running) {
-        if (playing) {
+    while (atomic_load(&running)) {
+        if (atomic_load(&playing)) {
             if (t_note >= samples_per_step) {
                 t_note = 0;
-                active_sound = sequence[current_step];
-                current_step = (current_step + 1) % NUM_STEPS;
+                pthread_mutex_lock(&sequencer_lock);
+                for (int track = 0; track < NUM_TRACKS; track++) {
+                    active[track] = sequence[track][step];
+                }
+                play_step = step;
+                pthread_mutex_unlock(&sequencer_lock);
+                step = (step + 1) % NUM_STEPS;
             }
         } else {
             t_note = 999999;
+            for (int track = 0; track < NUM_TRACKS; track++) {
+                active[track] = 0;
+            }
         }
 
         float out = 0.0f;
-        if (active_sound == 1) out = gen_kick(t_note);
-        else if (active_sound == 2) out = gen_snare(t_note);
-        else if (active_sound == 3) out = gen_hihat(t_note);
-        else if (active_sound == 4) out = gen_tom(t_note);
+        if (active[TRACK_KICK]) out += gen_kick(t_note);
+        if (active[TRACK_SNARE]) out += gen_snare(t_note);
+        if (active[TRACK_HIHAT]) out += gen_hihat(t_note);
+        if (active[TRACK_TOM]) out += gen_tom(t_note);
+        if (out > 1.0f) out = 1.0f;
+        if (out < -1.0f) out = -1.0f;
 
         // 16-bit PCM
         int16_t sample = (int16_t)(out * 30000.0f);
@@ -80,8 +112,12 @@ void* audio_loop(void* arg) {
 }
 
 struct termios orig_termios;
-void reset_terminal() { tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios); }
-void set_raw_terminal() {
+void reset_terminal(void) {
+    printf("\033[?25h");
+    fflush(stdout);
+    tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
+}
+void set_raw_terminal(void) {
     tcgetattr(STDIN_FILENO, &orig_termios);
     atexit(reset_terminal);
     struct termios raw = orig_termios;
@@ -91,38 +127,70 @@ void set_raw_terminal() {
     tcsetattr(STDIN_FILENO, TCSANOW, &raw);
 }
 
-void draw_ui() {
-    printf("\r\033[K");
-    printf("PUNCH | Play/Pause: [l] | Clear: [;] | Nav: [j/k] | Sounds: [a/s/d/f] | Quit: [q]\n\r");
+void draw_ui(void) {
+    int local_sequence[NUM_TRACKS][NUM_STEPS];
+    int local_play_step;
+    int local_playing = atomic_load(&playing);
 
+    pthread_mutex_lock(&sequencer_lock);
+    memcpy(local_sequence, sequence, sizeof(sequence));
+    local_play_step = play_step;
+    pthread_mutex_unlock(&sequencer_lock);
+
+    printf("\033[H\033[J");
+    printf("PUNCH | Play/Pause: [l] | Step: [j/k] | Track: [i/m] | Toggle: [space] | K/S/H/T: [a/s/d/f] | Clear: [;] | Quit: [q]\n\r");
+    printf("      ");
     for (int i = 0; i < NUM_STEPS; i++) {
-        char symbol = '-';
-        if (sequence[i] == 1) symbol = 'K';
-        if (sequence[i] == 2) symbol = 'S';
-        if (sequence[i] == 3) symbol = 'H';
-        if (sequence[i] == 4) symbol = 'T';
-
-        if (i == cursor_pos) {
-            printf("[%c]", symbol);
-        } else if (i == current_step && playing) {
-            printf("*%c*", symbol);
-        } else {
-            printf(" %c ", symbol);
-        }
+        printf(" %02d", i + 1);
     }
-    printf("\033[A\r");
+    printf("\n\r");
+
+    for (int track = 0; track < NUM_TRACKS; track++) {
+        printf("%s ", track_names[track]);
+        for (int i = 0; i < NUM_STEPS; i++) {
+            char symbol = local_sequence[track][i] ? track_symbols[track] : '-';
+            int is_cursor = (track == cursor_track && i == cursor_pos);
+            int is_playing_step = (i == local_play_step && local_playing);
+
+            if (is_cursor) {
+                printf("[%c]", symbol);
+            } else if (is_playing_step) {
+                printf("*%c*", symbol);
+            } else {
+                printf(" %c ", symbol);
+            }
+        }
+        printf("\n\r");
+    }
     fflush(stdout);
 }
 
-int main() {
+void toggle_track_step(int track, int step) {
+    pthread_mutex_lock(&sequencer_lock);
+    sequence[track][step] = !sequence[track][step];
+    pthread_mutex_unlock(&sequencer_lock);
+}
+
+void clear_track_step(int track, int step) {
+    pthread_mutex_lock(&sequencer_lock);
+    sequence[track][step] = 0;
+    pthread_mutex_unlock(&sequencer_lock);
+}
+
+int main(void) {
     set_raw_terminal();
 
-    sequence[0] = 1; sequence[4] = 3; sequence[8] = 2; sequence[12] = 3;
+    printf("\033[?25l");
+
+    sequence[TRACK_KICK][0] = 1;
+    sequence[TRACK_HIHAT][4] = 1;
+    sequence[TRACK_SNARE][8] = 1;
+    sequence[TRACK_HIHAT][12] = 1;
 
     pthread_t audio_thread;
     pthread_create(&audio_thread, NULL, audio_loop, NULL);
 
-    while (running) {
+    while (atomic_load(&running)) {
         draw_ui();
 
         char c;
@@ -130,13 +198,16 @@ int main() {
             switch(c) {
                 case 'j': cursor_pos = (cursor_pos - 1 + NUM_STEPS) % NUM_STEPS; break; // Back
                 case 'k': cursor_pos = (cursor_pos + 1) % NUM_STEPS; break;             // Forward
-                case 'a': sequence[cursor_pos] = 1; cursor_pos = (cursor_pos + 1) % NUM_STEPS; break; // Kick
-                case 's': sequence[cursor_pos] = 2; cursor_pos = (cursor_pos + 1) % NUM_STEPS; break; // Snare
-                case 'd': sequence[cursor_pos] = 3; cursor_pos = (cursor_pos + 1) % NUM_STEPS; break; // Hi-hat
-                case 'f': sequence[cursor_pos] = 4; cursor_pos = (cursor_pos + 1) % NUM_STEPS; break; // Tom
-                case 'l': playing = !playing; break;                                    // Play/Pause
-                case ';': sequence[cursor_pos] = 0; break;                              // Clear step
-                case 'q': running = 0; break;                                           // Quit
+                case 'i': cursor_track = (cursor_track - 1 + NUM_TRACKS) % NUM_TRACKS; break; // Track up
+                case 'm': cursor_track = (cursor_track + 1) % NUM_TRACKS; break;              // Track down
+                case ' ': toggle_track_step(cursor_track, cursor_pos); break;
+                case 'a': toggle_track_step(TRACK_KICK, cursor_pos); break;
+                case 's': toggle_track_step(TRACK_SNARE, cursor_pos); break;
+                case 'd': toggle_track_step(TRACK_HIHAT, cursor_pos); break;
+                case 'f': toggle_track_step(TRACK_TOM, cursor_pos); break;
+                case 'l': atomic_store(&playing, !atomic_load(&playing)); break;         // Play/Pause
+                case ';': clear_track_step(cursor_track, cursor_pos); break;            // Clear cell
+                case 'q': atomic_store(&running, 0); break;                             // Quit
             }
         }
         usleep(30000);
